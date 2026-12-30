@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-unit-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Run Starter Unit Tests (Skip Testcontainers Samples)
+        run: >
+          mvn -B clean test
+          -pl accounting-core,accounting-payment-starter,accounting-writeoff-starter,accounting-gl-starter
+
+      - name: Compile Sample Modules (No Container Execution)
+        run: mvn -B test-compile

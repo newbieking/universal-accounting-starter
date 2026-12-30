@@ -1,0 +1,15 @@
+package io.github.newbieking.accounting.core.exception;
+
+public enum AccountingErrorCode {
+    INVALID_ARGUMENT,
+    IDEMPOTENCY_CONFLICT,
+    CURRENCY_MISMATCH,
+    NOT_FOUND,
+    INVALID_STATE,
+    INSUFFICIENT_BALANCE,
+    REFUND_EXCEEDS_LIMIT,
+    WITHDRAWAL_FORBIDDEN,
+    CHANNEL_NOT_REGISTERED,
+    CHANNEL_EXECUTION_FAILED,
+    SERIALIZATION_ERROR
+}
