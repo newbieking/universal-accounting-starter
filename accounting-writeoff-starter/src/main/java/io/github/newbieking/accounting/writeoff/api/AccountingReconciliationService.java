@@ -1,13 +1,17 @@
 package io.github.newbieking.accounting.writeoff.api;
 
+import java.time.OffsetDateTime;
 import java.util.List;
 
 /**
- * Projection drift self-check and T+1 finance summary query API.
+ * Projection drift self-check (full & incremental) and T+1 finance summary query API.
  */
 public interface AccountingReconciliationService {
 
     DriftHealthReport checkProjectionDrift(String tenantId);
+
+    /** Incremental window drift check backed by (tenant_id, updated_at) indexes for large datasets. */
+    DriftHealthReport checkIncrementalDrift(String tenantId, OffsetDateTime updatedSince);
 
     List<T1FinanceSummaryRow> queryT1Summary(String tenantId, String bizDate);
 

@@ -233,7 +233,7 @@ public class JdbcBillingWriteoffService implements BillingWriteoffService {
                     long newSettled = settledMinor + applySum;
                     String newStatus = (newSettled == totalMinor) ? "PAID" : "PARTIAL";
                     jdbc.update(
-                            "UPDATE acc_bill SET settled_minor = ?, status = ?, paid_at = CASE WHEN ? = 'PAID' THEN now() ELSE paid_at END WHERE id = ?",
+                            "UPDATE acc_bill SET settled_minor = ?, status = ?, updated_at = now(), paid_at = CASE WHEN ? = 'PAID' THEN now() ELSE paid_at END WHERE id = ?",
                             newSettled, newStatus, newStatus, cmd.billId()
                     );
 
@@ -364,7 +364,7 @@ public class JdbcBillingWriteoffService implements BillingWriteoffService {
                     long newRefunded = origRefunded + refundAmt;
                     String newStatus = (newRefunded >= origTotal) ? "REFUNDED" : "PARTIAL_REFUND";
                     jdbc.update(
-                            "UPDATE acc_bill SET refunded_minor = ?, settled_minor = settled_minor - ?, status = ? WHERE id = ?",
+                            "UPDATE acc_bill SET refunded_minor = ?, settled_minor = settled_minor - ?, status = ?, updated_at = now() WHERE id = ?",
                             newRefunded, refundAmt, newStatus, cmd.billId()
                     );
 
@@ -415,7 +415,7 @@ public class JdbcBillingWriteoffService implements BillingWriteoffService {
                         }
                     }
 
-                    jdbc.update("UPDATE acc_bill SET settled_minor = 0, status = 'OPEN', paid_at = NULL WHERE id = ?", cmd.billId());
+                    jdbc.update("UPDATE acc_bill SET settled_minor = 0, status = 'OPEN', paid_at = NULL, updated_at = now() WHERE id = ?", cmd.billId());
 
                     eventPublisher.publish(new AccountingEvent(
                             null, cmd.tenantId(), "WRITEOFF_REVERSED", "BILL", String.valueOf(cmd.billId()), currency,

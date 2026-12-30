@@ -19,7 +19,9 @@ CREATE TABLE acc_payment_receipt (
                       CHECK (status IN ('INIT', 'SUCCESS', 'FAILED')),
     memo              VARCHAR(255) NULL,
     biz_meta          JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    biz_date          DATE         NOT NULL DEFAULT CURRENT_DATE,
     created_at        TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    updated_at        TIMESTAMPTZ  NOT NULL DEFAULT now(),
 
     CONSTRAINT uk_acc_receipt_no      UNIQUE (tenant_id, receipt_no),
     CONSTRAINT uk_acc_receipt_ch_txn  UNIQUE (tenant_id, channel, channel_txn_id),
@@ -30,5 +32,6 @@ CREATE TABLE acc_payment_receipt (
      OR (txn_type = 'REFUND' AND origin_receipt_id IS NOT NULL)
     )
 );
-CREATE INDEX idx_acc_receipt_party ON acc_payment_receipt (tenant_id, party_id, id DESC);
-CREATE INDEX idx_acc_receipt_biz   ON acc_payment_receipt (tenant_id, biz_type, biz_order_no);
+CREATE INDEX idx_acc_receipt_party    ON acc_payment_receipt (tenant_id, party_id, id DESC);
+CREATE INDEX idx_acc_receipt_biz      ON acc_payment_receipt (tenant_id, biz_type, biz_order_no);
+CREATE INDEX idx_acc_receipt_biz_date ON acc_payment_receipt (tenant_id, biz_date);

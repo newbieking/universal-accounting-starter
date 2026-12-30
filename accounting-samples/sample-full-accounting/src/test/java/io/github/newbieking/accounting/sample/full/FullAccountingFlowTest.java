@@ -28,6 +28,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -37,6 +38,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
+import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
@@ -136,11 +138,30 @@ class FullAccountingFlowTest {
         assertEquals(6000L, balances.get("CASH_PRINCIPAL")); // 100 - 80 + 40 = 60
         assertEquals(0L, balances.get("BONUS"));             // 20 - 20 = 0 (untouched)
 
-        // 5. Zero-drift projection check
+        // 5. Full & incremental zero-drift projection check + indexed T+1 biz_date summary
         DriftHealthReport health = reconciliationService.checkProjectionDrift(tenant);
-        assertTrue(health.isHealthy(), "Expected 0 drift, got: " + health);
+        assertTrue(health.isHealthy(), "Expected 0 full drift, got: " + health);
 
-        // 6. Pack 3 GL consumes Outbox events asynchronously -> auto posts balanced double-entry vouchers
+        DriftHealthReport incHealth = reconciliationService.checkIncrementalDrift(tenant, OffsetDateTime.now().minusMinutes(5));
+        assertTrue(incHealth.isHealthy(), "Expected 0 incremental drift, got: " + incHealth);
+
+        var t1Rows = reconciliationService.queryT1Summary(tenant, LocalDate.now().toString());
+        assertFalse(t1Rows.isEmpty(), "Expected T+1 summary rows for today's biz_date");
+
+        // 6. Seed Chart of Accounts & consume Outbox events -> auto posts balanced double-entry vouchers
+        glPostingService.ensureDefaultChartOfAccounts(tenant);
+        glPostingService.ensureAccount(tenant, "6602", "Admin Expense", "EXPENSE", "DEBIT", false);
+
+        // Verify GL foreign key rejects unregistered account codes
+        assertThrows(DataIntegrityViolationException.class, () -> glPostingService.postVoucher(new PostVoucherCmd(
+                tenant, LocalDate.now(), "CNY", "MANUAL", null, null,
+                List.of(
+                        new GlEntrySpec("9999", "DEBIT", 100, "Unknown account"),
+                        new GlEntrySpec("1002", "CREDIT", 100, "Bank")
+                ),
+                "Invalid account code test", "invalid-acct-01"
+        )));
+
         int vouchersPosted = glPostingService.consumePendingOutboxEvents(tenant, 100);
         assertTrue(vouchersPosted >= 7, "Expected at least 7 auto GL vouchers, got: " + vouchersPosted);
 

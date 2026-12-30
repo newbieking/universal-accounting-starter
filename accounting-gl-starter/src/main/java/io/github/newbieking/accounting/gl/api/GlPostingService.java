@@ -10,6 +10,10 @@ import java.util.List;
  */
 public interface GlPostingService {
 
+    void ensureAccount(String tenantId, String accountCode, String accountName, String category, String normalSide, boolean isControl);
+
+    void ensureDefaultChartOfAccounts(String tenantId);
+
     VoucherView postVoucher(PostVoucherCmd cmd);
 
     VoucherView reverseVoucher(ReverseVoucherCmd cmd);

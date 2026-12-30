@@ -51,6 +51,28 @@ public class JdbcGlPostingService implements GlPostingService {
 
     @Override
     @Transactional
+    public void ensureAccount(String tenantId, String accountCode, String accountName, String category, String normalSide, boolean isControl) {
+        jdbc.update(
+                """
+                INSERT INTO acc_gl_account (tenant_id, account_code, account_name, category, normal_side, is_control)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (tenant_id, account_code) DO NOTHING
+                """,
+                tenantId, accountCode, accountName, category, normalSide, isControl
+        );
+    }
+
+    @Override
+    @Transactional
+    public void ensureDefaultChartOfAccounts(String tenantId) {
+        ensureAccount(tenantId, DefaultAccountingRuleEngine.ACCT_BANK, "Bank / External Channel Deposit", "ASSET", "DEBIT", false);
+        ensureAccount(tenantId, DefaultAccountingRuleEngine.ACCT_AR, "Accounts Receivable", "ASSET", "DEBIT", true);
+        ensureAccount(tenantId, DefaultAccountingRuleEngine.ACCT_PREPAYMENT, "Unearned Revenue / Prepayment", "LIABILITY", "CREDIT", false);
+        ensureAccount(tenantId, DefaultAccountingRuleEngine.ACCT_REVENUE, "Main Operating Revenue", "REVENUE", "CREDIT", false);
+    }
+
+    @Override
+    @Transactional
     public VoucherView postVoucher(PostVoucherCmd cmd) {
         if (cmd.entries() == null || cmd.entries().size() < 2) {
             throw new AccountingException(AccountingErrorCode.INVALID_ARGUMENT, "Double-entry voucher requires at least 2 entries");

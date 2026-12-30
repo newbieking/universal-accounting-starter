@@ -57,7 +57,9 @@ CREATE TABLE acc_gl_entry (
     summary      VARCHAR(255) NULL,
     created_at   TIMESTAMPTZ  NOT NULL DEFAULT now(),
 
-    CONSTRAINT uk_acc_gl_entry_line UNIQUE (voucher_id, line_no)
+    CONSTRAINT uk_acc_gl_entry_line    UNIQUE (voucher_id, line_no),
+    CONSTRAINT fk_acc_gl_entry_account FOREIGN KEY (tenant_id, account_code)
+        REFERENCES acc_gl_account (tenant_id, account_code)
 );
 CREATE INDEX idx_acc_gl_entry_acct ON acc_gl_entry (tenant_id, account_code, id DESC);
 CREATE TRIGGER trg_acc_gl_entry_append_only

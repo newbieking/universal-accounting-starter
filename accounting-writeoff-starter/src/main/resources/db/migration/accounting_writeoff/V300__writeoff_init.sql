@@ -23,7 +23,9 @@ CREATE TABLE acc_bill (
     period_end       DATE         NULL,
     memo             VARCHAR(255) NULL,
     biz_meta         JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    biz_date         DATE         NOT NULL DEFAULT CURRENT_DATE,
     created_at       TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    updated_at       TIMESTAMPTZ  NOT NULL DEFAULT now(),
     paid_at          TIMESTAMPTZ  NULL,
 
     CONSTRAINT uk_acc_bill_no       UNIQUE (tenant_id, bill_no),
@@ -40,6 +42,8 @@ CREATE UNIQUE INDEX uk_acc_bill_biz_key
     WHERE unique_biz_key IS NOT NULL AND entry_type = 'BLUE' AND status <> 'VOID';
 CREATE INDEX idx_acc_bill_party    ON acc_bill (tenant_id, party_id, id DESC);
 CREATE INDEX idx_acc_bill_original ON acc_bill (original_bill_id) WHERE original_bill_id IS NOT NULL;
+CREATE INDEX idx_acc_bill_biz_date ON acc_bill (tenant_id, biz_date);
+CREATE INDEX idx_acc_bill_updated  ON acc_bill (tenant_id, updated_at) WHERE entry_type = 'BLUE';
 
 CREATE TABLE acc_bill_line (
     id               BIGSERIAL    PRIMARY KEY,
@@ -79,6 +83,7 @@ CREATE TABLE acc_source_account (
     CONSTRAINT uk_acc_source_account UNIQUE (tenant_id, party_id, account_type, currency),
     CONSTRAINT ck_acc_bonus_no_cash  CHECK (account_type <> 'BONUS' OR withdrawable = false)
 );
+CREATE INDEX idx_acc_source_updated ON acc_source_account (tenant_id, updated_at);
 
 CREATE TABLE acc_account_transaction (
     id                  BIGSERIAL    PRIMARY KEY,
@@ -93,9 +98,11 @@ CREATE TABLE acc_account_transaction (
     ref_type            VARCHAR(32)  NOT NULL,
     ref_id              VARCHAR(64)  NOT NULL,
     memo                VARCHAR(255) NULL,
+    biz_date            DATE         NOT NULL DEFAULT CURRENT_DATE,
     created_at          TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
-CREATE INDEX idx_acc_acctx_account ON acc_account_transaction (account_id, id DESC);
+CREATE INDEX idx_acc_acctx_account  ON acc_account_transaction (account_id, id DESC);
+CREATE INDEX idx_acc_acctx_biz_date ON acc_account_transaction (tenant_id, biz_date);
 CREATE TRIGGER trg_acc_acctx_append_only
     BEFORE UPDATE OR DELETE ON acc_account_transaction
     FOR EACH ROW EXECUTE FUNCTION fn_acc_append_only_guard();
@@ -149,7 +156,7 @@ SELECT s.tenant_id, s.id AS account_id, s.account_type, s.currency,
 
 CREATE VIEW v_acc_t1_finance_summary AS
 SELECT tenant_id,
-       to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS biz_date,
+       biz_date,
        currency,
        'PAYMENT_NET' AS accounting_item,
        channel AS dimension,
@@ -159,7 +166,7 @@ SELECT tenant_id,
  GROUP BY 1, 2, 3, 4, 5
 UNION ALL
 SELECT tenant_id,
-       to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS biz_date,
+       biz_date,
        currency,
        'ACCOUNT_NET' AS accounting_item,
        account_type AS dimension,
@@ -168,7 +175,7 @@ SELECT tenant_id,
  GROUP BY 1, 2, 3, 4, 5
 UNION ALL
 SELECT tenant_id,
-       to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS biz_date,
+       biz_date,
        currency,
        'BILL_NET_REVENUE' AS accounting_item,
        biz_type AS dimension,

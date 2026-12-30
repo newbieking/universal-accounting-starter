@@ -165,7 +165,7 @@ public class JdbcPaymentReceiptService implements PaymentReceiptService {
                     );
 
                     jdbc.update(
-                            "UPDATE acc_payment_receipt SET refunded_minor = refunded_minor + ? WHERE id = ?",
+                            "UPDATE acc_payment_receipt SET refunded_minor = refunded_minor + ?, updated_at = now() WHERE id = ?",
                             cmd.refundAmount().minor(), cmd.originReceiptId()
                     );
 
