@@ -70,6 +70,7 @@ public class JdbcGlPostingService implements GlPostingService {
         ensureAccount(tenantId, DefaultAccountingRuleEngine.ACCT_PREPAYMENT, "Unearned Revenue / Prepayment", "LIABILITY", "CREDIT", false);
         ensureAccount(tenantId, DefaultAccountingRuleEngine.ACCT_OUTPUT_TAX, "Output VAT Payable", "LIABILITY", "CREDIT", false);
         ensureAccount(tenantId, DefaultAccountingRuleEngine.ACCT_REVENUE, "Main Operating Revenue", "REVENUE", "CREDIT", false);
+        ensureAccount(tenantId, DefaultAccountingRuleEngine.ACCT_MARKETING_EXPENSE, "Marketing Bonus Expense", "EXPENSE", "DEBIT", false);
     }
 
     @Override

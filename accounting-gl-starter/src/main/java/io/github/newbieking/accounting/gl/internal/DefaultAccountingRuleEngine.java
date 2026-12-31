@@ -21,6 +21,7 @@ public class DefaultAccountingRuleEngine implements AccountingRuleEngine {
     public static final String ACCT_PREPAYMENT = "2202";
     public static final String ACCT_OUTPUT_TAX = "222101";
     public static final String ACCT_REVENUE = "6001";
+    public static final String ACCT_MARKETING_EXPENSE = "6601";
 
     @Override
     public List<GlEntrySpec> resolveEntries(AccountingEvent event) {
@@ -101,6 +102,12 @@ public class DefaultAccountingRuleEngine implements AccountingRuleEngine {
                     yield List.of(
                             new GlEntrySpec(ACCT_BANK, "DEBIT", amt, "Customer topup " + p.get("accountType"), partyId, billId),
                             new GlEntrySpec(ACCT_PREPAYMENT, "CREDIT", amt, "Record prepayment liability", partyId, billId)
+                    );
+                }
+                if ("TOPUP_BONUS".equals(refType)) {
+                    yield List.of(
+                            new GlEntrySpec(ACCT_MARKETING_EXPENSE, "DEBIT", amt, "Marketing bonus expense " + p.get("accountType"), partyId, billId),
+                            new GlEntrySpec(ACCT_PREPAYMENT, "CREDIT", amt, "Record bonus prepayment liability", partyId, billId)
                     );
                 }
                 yield List.of();

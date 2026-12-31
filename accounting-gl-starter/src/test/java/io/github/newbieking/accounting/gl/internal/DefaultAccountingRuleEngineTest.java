@@ -58,6 +58,20 @@ class DefaultAccountingRuleEngineTest {
         assertEquals(14, allEntries.size());
     }
 
+    @Test
+    void topupBonusDebitsMarketingExpenseAndCreditsPrepayment() {
+        List<GlEntrySpec> entries = engine.resolveEntries(
+                ev("ACCOUNT_CREDITED", Map.of("refType", "TOPUP_BONUS", "accountType", "BONUS", "amountMinor", 2000L))
+        );
+        assertEquals(2, entries.size());
+        assertEquals(DefaultAccountingRuleEngine.ACCT_MARKETING_EXPENSE, entries.get(0).accountCode());
+        assertEquals("DEBIT", entries.get(0).side());
+        assertEquals(2000L, entries.get(0).amountMinor());
+        assertEquals(DefaultAccountingRuleEngine.ACCT_PREPAYMENT, entries.get(1).accountCode());
+        assertEquals("CREDIT", entries.get(1).side());
+        assertEquals(2000L, entries.get(1).amountMinor());
+    }
+
     private AccountingEvent ev(String type, Map<String, Object> payload) {
         return new AccountingEvent("evt-" + type, "tenant-1", type, "BILL", "1", "CNY", payload);
     }
