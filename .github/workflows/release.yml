@@ -58,4 +58,5 @@ jobs:
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: >
           mvn -B -Prelease deploy -DskipTests
+          -pl .,accounting-bom,accounting-core,accounting-payment-starter,accounting-writeoff-starter,accounting-gl-starter
           -Dcentral.autoPublish=${{ inputs.auto_publish || 'false' }}
