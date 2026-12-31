@@ -1,0 +1,176 @@
+# Universal Accounting Starter (`0.1.0`) — LLM 使用手册
+
+> 本手册专为 AI 编程助手（Cursor / Claude / Codex / Antigravity 等）编写，可直接作为 `llms.txt`、项目 Rule 或提示词上下文粘贴使用，确保生成零幻觉的接入代码。
+
+---
+
+## 1. 基准信息与坐标
+
+- **GroupId**: `io.github.newbieking.accounting`
+- **Version**: `0.1.0`（已发布至 Maven Central，`https://repo.maven.apache.org/maven2`）
+- **运行要求**: Java 17+、Spring Boot 3.4+、Spring JDBC、PostgreSQL 16
+- **根包名**: `io.github.newbieking.accounting`
+- **源码仓库**: `https://github.com/newbieking/universal-accounting-starter`
+
+### 1.1 先引入 BOM（`dependencyManagement`）
+
+```xml
+<dependencyManagement>
+    <dependencies>
+        <dependency>
+            <groupId>io.github.newbieking.accounting</groupId>
+            <artifactId>accounting-bom</artifactId>
+            <version>0.1.0</version>
+            <type>pom</type>
+            <scope>import</scope>
+        </dependency>
+    </dependencies>
+</dependencyManagement>
+```
+
+### 1.2 按业务形态选择模块（严禁盲目全量引入）
+
+| 业务形态 | 仅需引入的 Starter | 自动传递的 Pack | 适用场景 |
+| :--- | :--- | :--- | :--- |
+| 极简 C 端直付 | `accounting-payment-starter` | Pack 0 + Pack 1 | 无钱包、无组合支付、无核销，仅收付流水与原路退 |
+| 复杂零售 / SaaS 计费 | `accounting-writeoff-starter` | Pack 0 + Pack 1 + Pack 2 | 蓝/红字账单、优惠分离、多口袋余额、组合支付、多对多核销与行级红冲 |
+| 独立总账服务 | `accounting-gl-starter` | Pack 0 + Pack 3 | 仅订阅 Outbox 事件做复式记账与期间关账（**不拉** Pack 1/2） |
+| 中大型 B 端 / 业财一体 | `accounting-writeoff-starter` + `accounting-gl-starter` | Pack 0 + 1 + 2 + 3 | 全套单据、资金、核销、总账、期间关账与审计 |
+
+> **约束**：`universal-accounting-parent` 和 `accounting-bom` 不包含 `<dependencies>`，不引入任何业务代码。
+
+---
+
+## 2. 数据库迁移（PostgreSQL DDL）
+
+各 Pack 的 SQL 脚本位于独立 Classpath 目录，**必须按文件名升序执行**（可用 `AccountingMigrationLocations.discoverPresentLocations()` 自动发现已引入的 Pack）：
+
+| Pack | Classpath 目录 | 按顺序执行的脚本 |
+| :--- | :--- | :--- |
+| Pack 0 | `classpath:db/migration/accounting_core` | `V100__core_init.sql`、`V101__core_audit_currency.sql` |
+| Pack 1 | `classpath:db/migration/accounting_payment` | `V200__payment_init.sql`、`V201__payment_reconciliation.sql` |
+| Pack 2 | `classpath:db/migration/accounting_writeoff` | `V300__writeoff_init.sql`、`V301__writeoff_tax_header.sql`、`V302__bill_discount_separation.sql` |
+| Pack 3 | `classpath:db/migration/accounting_gl` | `V400__gl_init.sql`、`V401__gl_subledger_rules.sql` |
+
+Flyway 示例：
+```yaml
+spring:
+  flyway:
+    locations:
+      - classpath:db/migration
+      - classpath:db/migration/accounting_core
+      - classpath:db/migration/accounting_payment
+      - classpath:db/migration/accounting_writeoff
+      # 仅在引入 accounting-gl-starter 时取消注释：
+      # - classpath:db/migration/accounting_gl
+```
+
+---
+
+## 3. 配置项契约（`AccountingProperties`）
+
+配置前缀为 `accounting`，仅允许使用以下真实字段：
+
+```yaml
+accounting:
+  default-currency: CNY              # 默认 CNY
+  preset: SAAS_BILLING               # 枚举: CUSTOM | C_END_INSTANT | SAAS_BILLING | B2B_ERP (默认 SAAS_BILLING)
+  payment:
+    enabled: true                    # 默认 true
+  writeoff:
+    enabled: true                    # 默认 true
+    # 可选覆盖，未指定时按 preset 自动推导：
+    # B2B_ERP -> REQUIRE_RESET_CLEARING；其余 -> AUTO_REVERSE_ALLOCATION
+    cleared-bill-red-policy: AUTO_REVERSE_ALLOCATION
+  gl:
+    enabled: false                   # 默认 true；未引入 Pack 3 无影响，引入后按需开关
+    rule-source: JAVA                # 可选: JAVA | DB (默认 JAVA)
+    # 可选覆盖，未指定时 B2B_ERP -> true，其余 -> false
+    enforce-close-outbox-gate: false
+```
+
+### `preset` 推导规则
+- `B2B_ERP`：`clearedBillRedPolicy = REQUIRE_RESET_CLEARING`（红冲已核销账单前必须先解除核销），`enforceCloseOutboxGate = true`（关账前校验 Outbox 无积压）。
+- `SAAS_BILLING` / `C_END_INSTANT` / `CUSTOM`：`clearedBillRedPolicy = AUTO_REVERSE_ALLOCATION`，`enforceCloseOutboxGate = false`。
+
+---
+
+## 4. 核心 API 与 SPI 清单（严禁臆造不存在的类名）
+
+### 4.1 Pack 0：`accounting-core`
+- **模型 / 异常**
+  - `io.github.newbieking.accounting.core.model.Money`（不可变金额值对象，禁止用 `double`/`float` 表示金额）
+  - `io.github.newbieking.accounting.core.model.BizContext`
+  - `io.github.newbieking.accounting.core.model.CurrencyDef`
+  - `io.github.newbieking.accounting.core.exception.AccountingException`
+  - `io.github.newbieking.accounting.core.exception.AccountingErrorCode`
+- **配置与工具**
+  - `io.github.newbieking.accounting.core.autoconfigure.AccountingProperties`
+  - `io.github.newbieking.accounting.core.autoconfigure.AccountingMigrationLocations`
+- **SPI（均提供默认实现，可注册 Spring Bean 覆盖）**
+  - `io.github.newbieking.accounting.core.spi.AccountingEventPublisher`（默认 `JdbcOutboxEventPublisher`）
+  - `io.github.newbieking.accounting.core.spi.AuditRecorder`（默认 `JdbcAuditRecorder`）
+  - `io.github.newbieking.accounting.core.spi.CurrencyRegistry`（默认 `DefaultCurrencyRegistry`）
+  - `io.github.newbieking.accounting.core.spi.DocumentNoGenerator`（默认 `DefaultDocumentNoGenerator`）
+  - `io.github.newbieking.accounting.core.spi.IdempotencyExecutor`（默认 `JdbcIdempotencyExecutor`）
+
+### 4.2 Pack 1：`accounting-payment-starter`
+- **对外 Service API**
+  - `io.github.newbieking.accounting.payment.api.PaymentReceiptService`（收付流水、原路退款）
+  - `io.github.newbieking.accounting.payment.api.ChannelReconciliationService`（渠道对账）
+- **需要宿主按需实现的 SPI**
+  - `io.github.newbieking.accounting.payment.spi.PaymentChannelAdapter`（对接微信/支付宝/Stripe 等真实渠道）
+  - `io.github.newbieking.accounting.payment.spi.ChannelStatementSpi`（拉取三方渠道对账单）
+
+### 4.3 Pack 2：`accounting-writeoff-starter`
+- **对外 Service API**
+  - `io.github.newbieking.accounting.writeoff.api.BillingWriteoffService`（开蓝票/账单、核销、解除核销、行级红冲）
+  - `io.github.newbieking.accounting.writeoff.api.SourceAccountService`（多口袋储值/赠金/积分账户）
+  - `io.github.newbieking.accounting.writeoff.api.AccountingReconciliationService`（账务零漂移校验与汇总视图）
+- **可替换策略 SPI**
+  - `io.github.newbieking.accounting.writeoff.spi.AccountTypePolicy`
+  - `io.github.newbieking.accounting.writeoff.spi.DiscountAllocator`（默认按比例分摊 `ProportionalDiscountAllocator`）
+  - `io.github.newbieking.accounting.writeoff.spi.RefundPriorityStrategy`（默认 `DefaultRefundPriorityStrategy`）
+
+### 4.4 Pack 3：`accounting-gl-starter`
+- **对外 Service API**
+  - `io.github.newbieking.accounting.gl.api.GlPostingService`（消费 Outbox 事件生成复式凭证）
+  - `io.github.newbieking.accounting.gl.api.GlReconciliationService`（试算平衡、总账与明细账核对）
+  - `io.github.newbieking.accounting.gl.api.PeriodCloseService`（会计期间关账/重开）
+- **可替换策略 SPI**
+  - `io.github.newbieking.accounting.gl.spi.AccountingRuleEngine`（默认 `JAVA` -> `DefaultAccountingRuleEngine`；`DB` -> `JdbcPostingRuleEngine`）
+
+---
+
+## 5. 必须遵守的账务不变量与语义（防幻觉核心）
+
+1. **金额一律使用最小货币单位（`minor`，如 CNY 的“分” / `long`）和 `Money` 对象**，严禁使用浮点运算。
+2. **严禁直接 `UPDATE` / `DELETE` 追加式流水表**（如 `acc_audit_event`、`acc_bill_discount` 等均挂有 append-only 触发器）：
+   - 冲正、退款、红冲必须通过 Service API 追加反向/冲销记录。
+3. **优惠券（`COUPON`）与资金/余额（`BONUS` / `CASH_PRINCIPAL` / `PAYMENT`）严格分离**：
+   - `COUPON` 属于 **Layer 1 商业折扣**，写入 `acc_bill_discount`（含 `bearer`: `MERCHANT | PLATFORM`），直接扣减账单应付金额；**禁止**将其写入 `acc_writeoff_allocation`。
+   - `acc_writeoff_allocation` 只记录真正的 **Layer 3 核销行**（每条均关联 `acc_writeoff_record`）。
+4. **负债类账户借贷方向**：
+   - `CASH_PRINCIPAL`（储值本金）、`BONUS`（赠金）在商户视角属于**负债（`2202`）**：充值/退回增加余额为 **`CREDIT`**，消费/核销扣减余额为 **`DEBIT`**。
+   - 赠金（`BONUS`）发放的复式分录映射为 **`DEBIT 6601（销售费用-营销赠金）/ CREDIT 2202（预收账款/储值负债）`**。
+5. **红冲策略尊重 `ClearedBillRedPolicy`**：
+   - 在 `B2B_ERP`（或显式设为 `REQUIRE_RESET_CLEARING`）模式下，对已核销账单执行 `redRefundLine` 前必须先调用 `resetClearing*` 解除核销；业务层不得绕过 Service 改表。
+6. **不要在核心 Service 中硬编码 `if (preset == ...)` 分支**：
+   - 业务形态差异应通过：① Maven Pack 依赖裁剪、② `AccountingProperties` 配置、③ 实现对应 SPI Bean 来表达。
+7. **参考范例**：
+   - 极简 C 端接入：`accounting-samples/sample-minimal-ecommerce`（`MinimalEcommerceApplication`）
+   - 全链路 Pack 0~3 接入：`accounting-samples/sample-full-accounting`（`FullAccountingApplication`）
+
+---
+
+## 6. 给 LLM 的推荐接入提示词模板
+
+```text
+请使用 Maven Central 上的 io.github.newbieking.accounting:accounting-bom:0.1.0 接入 Universal Accounting Starter。
+业务形态：<填写：极简 C 端直付 / 复杂零售与 SaaS / B 端业财一体>。
+要求：
+1. 仅引入所需的最少 Starter，不引入 accounting-samples，也不在未要求时引入 accounting-gl-starter。
+2. 遵循本手册中的真实包名、AccountingProperties 配置项与 SQL 迁移目录（按文件名升序加载）。
+3. 金额统一使用最小单位 long/Money；优惠折扣走 acc_bill_discount，核销只走 acc_writeoff_allocation；不得直接 UPDATE/DELETE 流水或审计表。
+4. 遇到未在手册列出的类名或字段时先向我确认，严禁臆造 API。
+```
