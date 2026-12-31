@@ -12,6 +12,7 @@
 
     <artifactId>accounting-writeoff-starter</artifactId>
     <name>Accounting Writeoff Starter (Pack 2)</name>
+    <description>Blue/red billing, discount separation, tax, and multi-source writeoff allocation starter for Universal Accounting</description>
 
     <dependencies>
         <dependency>

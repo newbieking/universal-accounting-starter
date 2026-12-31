@@ -12,6 +12,7 @@
 
     <artifactId>accounting-core</artifactId>
     <name>Accounting Core (Pack 0)</name>
+    <description>Core contracts, money/currency registry, idempotency, outbox, audit trail, and presets for Universal Accounting Starter</description>
 
     <dependencies>
         <dependency>

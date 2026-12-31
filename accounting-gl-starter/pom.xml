@@ -12,6 +12,7 @@
 
     <artifactId>accounting-gl-starter</artifactId>
     <name>Accounting General Ledger Starter (Pack 3)</name>
+    <description>Double-entry general ledger posting, configurable rules, subledger tie-out, and period close starter for Universal Accounting</description>
 
     <!-- Pack 3 仅依赖 accounting-core，通过 Outbox 事件与交易链路彻底解耦 -->
     <dependencies>

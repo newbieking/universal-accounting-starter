@@ -12,6 +12,7 @@
 
     <artifactId>accounting-payment-starter</artifactId>
     <name>Accounting Payment Starter (Pack 1)</name>
+    <description>Payment flow ledger, internal accounts, and channel reconciliation starter for Universal Accounting</description>
 
     <dependencies>
         <dependency>
