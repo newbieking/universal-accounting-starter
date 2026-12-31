@@ -1,11 +1,14 @@
 package io.github.newbieking.accounting.writeoff.internal;
 
+import io.github.newbieking.accounting.core.autoconfigure.AccountingProperties.ClearedBillRedPolicy;
 import io.github.newbieking.accounting.core.exception.AccountingErrorCode;
 import io.github.newbieking.accounting.core.exception.AccountingException;
 import io.github.newbieking.accounting.core.model.BizContext;
 import io.github.newbieking.accounting.core.model.Money;
 import io.github.newbieking.accounting.core.spi.AccountingEventPublisher;
 import io.github.newbieking.accounting.core.spi.AccountingEventPublisher.AccountingEvent;
+import io.github.newbieking.accounting.core.spi.AuditRecorder;
+import io.github.newbieking.accounting.core.spi.AuditRecorder.AuditEntry;
 import io.github.newbieking.accounting.core.spi.DocumentNoGenerator;
 import io.github.newbieking.accounting.core.spi.IdempotencyExecutor;
 import io.github.newbieking.accounting.payment.api.PaymentReceiptService;
@@ -37,6 +40,8 @@ public class JdbcBillingWriteoffService implements BillingWriteoffService {
     private final SourceAccountService accountService;
     private final DiscountAllocator discountAllocator;
     private final RefundPriorityStrategy refundPriorityStrategy;
+    private final ClearedBillRedPolicy clearedBillRedPolicy;
+    private final AuditRecorder auditRecorder;
 
     public JdbcBillingWriteoffService(
             JdbcTemplate jdbc,
@@ -49,6 +54,23 @@ public class JdbcBillingWriteoffService implements BillingWriteoffService {
             DiscountAllocator discountAllocator,
             RefundPriorityStrategy refundPriorityStrategy
     ) {
+        this(jdbc, mapper, idempotency, noGenerator, eventPublisher, paymentService, accountService,
+                discountAllocator, refundPriorityStrategy, ClearedBillRedPolicy.AUTO_REVERSE_ALLOCATION, null);
+    }
+
+    public JdbcBillingWriteoffService(
+            JdbcTemplate jdbc,
+            ObjectMapper mapper,
+            IdempotencyExecutor idempotency,
+            DocumentNoGenerator noGenerator,
+            AccountingEventPublisher eventPublisher,
+            PaymentReceiptService paymentService,
+            SourceAccountService accountService,
+            DiscountAllocator discountAllocator,
+            RefundPriorityStrategy refundPriorityStrategy,
+            ClearedBillRedPolicy clearedBillRedPolicy,
+            AuditRecorder auditRecorder
+    ) {
         this.jdbc = jdbc;
         this.mapper = mapper;
         this.idempotency = idempotency;
@@ -58,6 +80,10 @@ public class JdbcBillingWriteoffService implements BillingWriteoffService {
         this.accountService = accountService;
         this.discountAllocator = discountAllocator;
         this.refundPriorityStrategy = refundPriorityStrategy;
+        this.clearedBillRedPolicy = clearedBillRedPolicy == null
+                ? ClearedBillRedPolicy.AUTO_REVERSE_ALLOCATION
+                : clearedBillRedPolicy;
+        this.auditRecorder = auditRecorder;
     }
 
     @Override
@@ -104,6 +130,17 @@ public class JdbcBillingWriteoffService implements BillingWriteoffService {
                     if (total < 0) {
                         throw new AccountingException(AccountingErrorCode.INVALID_ARGUMENT, "Bill totalMinor cannot be negative");
                     }
+                    long totalTax = 0L;
+                    for (BillLineInput line : cmd.lines()) {
+                        if (line.taxMinor() < 0) {
+                            throw new AccountingException(AccountingErrorCode.INVALID_ARGUMENT, "Line taxMinor cannot be negative");
+                        }
+                        totalTax = Math.addExact(totalTax, line.taxMinor());
+                    }
+                    if (totalTax > total) {
+                        throw new AccountingException(AccountingErrorCode.INVALID_ARGUMENT,
+                                "Bill taxMinor (" + totalTax + ") exceeds totalMinor (" + total + ")");
+                    }
 
                     String billNo = noGenerator.nextNo(tenantId, "BILL");
                     long billId = jdbc.queryForObject(
@@ -111,14 +148,14 @@ public class JdbcBillingWriteoffService implements BillingWriteoffService {
                             INSERT INTO acc_bill (
                                 tenant_id, bill_no, party_id, biz_type, biz_order_no, unique_biz_key,
                                 entry_type, original_bill_id, currency,
-                                subtotal_minor, discount_minor, total_minor, settled_minor, refunded_minor,
+                                subtotal_minor, discount_minor, total_minor, tax_minor, settled_minor, refunded_minor,
                                 status, discount_label, period_start, period_end, memo
-                            ) VALUES (?, ?, ?, ?, ?, ?, 'BLUE', NULL, ?, ?, ?, ?, 0, 0, 'OPEN', ?, ?, ?, ?)
+                            ) VALUES (?, ?, ?, ?, ?, ?, 'BLUE', NULL, ?, ?, ?, ?, ?, 0, 0, 'OPEN', ?, ?, ?, ?)
                             RETURNING id
                             """,
                             Long.class,
                             tenantId, billNo, cmd.ctx().partyId(), cmd.ctx().bizType(), cmd.ctx().bizOrderNo(), cmd.uniqueBizKey(),
-                            currency, subtotal, cmd.totalDiscountMinor(), total,
+                            currency, subtotal, cmd.totalDiscountMinor(), total, totalTax,
                             cmd.discountLabel(), cmd.periodStart(), cmd.periodEnd(), cmd.memo()
                     );
 
@@ -130,25 +167,26 @@ public class JdbcBillingWriteoffService implements BillingWriteoffService {
                                 """
                                 INSERT INTO acc_bill_line (
                                     bill_id, line_no, original_line_id, item_type, item_code, item_name,
-                                    quantity, unit_price_minor, amount_minor, discount_minor, net_minor, biz_meta
-                                ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb)
+                                    quantity, unit_price_minor, amount_minor, discount_minor, net_minor, tax_minor, biz_meta
+                                ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb)
                                 """,
                                 billId, i + 1, line.itemType(), line.itemCode(), line.itemName(),
-                                line.quantity(), line.unitPriceMinor(), line.amountMinor(), disc, net, toJson(line.bizMeta())
+                                line.quantity(), line.unitPriceMinor(), line.amountMinor(), disc, net, line.taxMinor(), toJson(line.bizMeta())
                         );
                     }
 
                     if (cmd.totalDiscountMinor() > 0) {
                         String label = (cmd.discountLabel() == null || cmd.discountLabel().isBlank())
                                 ? "COUPON:DISCOUNT" : "COUPON:" + cmd.discountLabel();
-                        insertAllocation(tenantId, billId, null, "COUPON", null, label, "APPLY", currency,
+                        insertAllocation(tenantId, billId, null, null, "COUPON", null, label, "APPLY", currency,
                                 cmd.totalDiscountMinor(), "Line-allocated commercial discount");
                     }
 
                     eventPublisher.publish(new AccountingEvent(
                             null, tenantId, "BILL_ISSUED", "BILL", String.valueOf(billId), currency,
-                            Map.of("billNo", billNo, "entryType", "BLUE", "bizType", cmd.ctx().bizType(),
-                                    "totalMinor", total, "discountMinor", cmd.totalDiscountMinor())
+                            Map.of("billId", billId, "billNo", billNo, "partyId", cmd.ctx().partyId(),
+                                    "entryType", "BLUE", "bizType", cmd.ctx().bizType(),
+                                    "totalMinor", total, "taxMinor", totalTax, "discountMinor", cmd.totalDiscountMinor())
                     ));
 
                     return new BillView(billId, billNo, "BLUE", currency, total, 0L, 0L, "OPEN");
@@ -195,6 +233,21 @@ public class JdbcBillingWriteoffService implements BillingWriteoffService {
                                 "Writeoff amount (" + applySum + ") exceeds bill open balance (" + remaining + ")");
                     }
 
+                    Long writeoffRecordId = null;
+                    if (applySum > 0) {
+                        String woNo = noGenerator.nextNo(cmd.tenantId(), "WO");
+                        writeoffRecordId = jdbc.queryForObject(
+                                """
+                                INSERT INTO acc_writeoff_record (
+                                    tenant_id, writeoff_no, source_mode, reversal_of_id, bill_id, amount_minor, currency, status, memo
+                                ) VALUES (?, ?, 'APPLY', NULL, ?, ?, ?, 'POSTED', ?)
+                                RETURNING id
+                                """,
+                                Long.class,
+                                cmd.tenantId(), woNo, cmd.billId(), applySum, currency, "Writeoff for bill " + billNo
+                        );
+                    }
+
                     for (WriteoffSourceInput src : cmd.sources()) {
                         String type = src.sourceType().trim().toUpperCase();
                         switch (type) {
@@ -204,7 +257,7 @@ public class JdbcBillingWriteoffService implements BillingWriteoffService {
                                         Money.of(src.amountMinor(), currency),
                                         "PAY", String.valueOf(cmd.billId()), "Writeoff bill " + billNo, null
                                 ));
-                                insertAllocation(cmd.tenantId(), cmd.billId(), null, "ACCOUNT", txn.accountId(),
+                                insertAllocation(cmd.tenantId(), cmd.billId(), null, writeoffRecordId, "ACCOUNT", txn.accountId(),
                                         "ACCOUNT:" + src.sourceKey(), "APPLY", currency, src.amountMinor(), "Account writeoff");
                             }
                             case "PAYMENT" -> {
@@ -221,10 +274,10 @@ public class JdbcBillingWriteoffService implements BillingWriteoffService {
                                     ));
                                     receiptId = receipt.id();
                                 }
-                                insertAllocation(cmd.tenantId(), cmd.billId(), null, "PAYMENT", receiptId,
+                                insertAllocation(cmd.tenantId(), cmd.billId(), null, writeoffRecordId, "PAYMENT", receiptId,
                                         src.sourceKey().trim().toUpperCase(), "APPLY", currency, src.amountMinor(), "Payment writeoff");
                             }
-                            case "COUPON" -> insertAllocation(cmd.tenantId(), cmd.billId(), null, "COUPON", null,
+                            case "COUPON" -> insertAllocation(cmd.tenantId(), cmd.billId(), null, writeoffRecordId, "COUPON", null,
                                     "COUPON:" + src.sourceKey(), "APPLY", currency, src.amountMinor(), "Coupon trace");
                             default -> throw new AccountingException(AccountingErrorCode.INVALID_ARGUMENT, "Unsupported sourceType: " + type);
                         }
@@ -280,10 +333,23 @@ public class JdbcBillingWriteoffService implements BillingWriteoffService {
                         throw new AccountingException(AccountingErrorCode.REFUND_EXCEEDS_LIMIT,
                                 "Refund amount (" + refundAmt + ") exceeds line remaining net (" + lineRem + ")");
                     }
-                    if (refundAmt > origSettled) {
+                    boolean requireResetFirst = clearedBillRedPolicy == ClearedBillRedPolicy.REQUIRE_RESET_CLEARING;
+                    if (requireResetFirst) {
+                        if (origSettled > 0) {
+                            throw new AccountingException(AccountingErrorCode.RESET_CLEARING_REQUIRED,
+                                    "Bill has settled balance (" + origSettled + "); call resetClearing before issuing red bill under REQUIRE_RESET_CLEARING policy");
+                        }
+                        if (refundAmt > origTotal - origRefunded) {
+                            throw new AccountingException(AccountingErrorCode.REFUND_EXCEEDS_LIMIT,
+                                    "Refund amount exceeds bill open balance (" + (origTotal - origRefunded) + ")");
+                        }
+                    } else if (refundAmt > origSettled) {
                         throw new AccountingException(AccountingErrorCode.REFUND_EXCEEDS_LIMIT,
                                 "Refund amount exceeds bill settled balance (" + origSettled + ")");
                     }
+
+                    long lineTax = ((Number) line.get("tax_minor")).longValue();
+                    long redTax = (lineNet > 0 && lineTax > 0) ? Math.round((double) lineTax * refundAmt / lineNet) : 0L;
 
                     // 1. Issue RED bill (original BLUE bill total_minor remains frozen)
                     String redNo = noGenerator.nextNo(cmd.tenantId(), "R-REF");
@@ -293,84 +359,89 @@ public class JdbcBillingWriteoffService implements BillingWriteoffService {
                             INSERT INTO acc_bill (
                                 tenant_id, bill_no, party_id, biz_type, biz_order_no,
                                 entry_type, original_bill_id, currency,
-                                subtotal_minor, discount_minor, total_minor, settled_minor, refunded_minor,
+                                subtotal_minor, discount_minor, total_minor, tax_minor, settled_minor, refunded_minor,
                                 status, memo, paid_at
-                            ) VALUES (?, ?, ?, 'PARTIAL_REFUND', ?, 'RED', ?, ?, ?, 0, ?, ?, 0, 'PAID', ?, now())
+                            ) VALUES (?, ?, ?, 'PARTIAL_REFUND', ?, 'RED', ?, ?, ?, 0, ?, ?, ?, 0, 'PAID', ?, now())
                             RETURNING id
                             """,
                             Long.class,
                             cmd.tenantId(), redNo, partyId, bizOrderNo, cmd.billId(), currency,
-                            refundAmt, refundAmt, refundAmt, "Red bill for " + origNo + ": " + reason
+                            refundAmt, refundAmt, redTax, refundAmt, "Red bill for " + origNo + ": " + reason
                     );
 
                     jdbc.update(
                             """
                             INSERT INTO acc_bill_line (
                                 bill_id, line_no, original_line_id, item_type, item_code, item_name,
-                                quantity, unit_price_minor, amount_minor, discount_minor, net_minor
-                            ) VALUES (?, 1, ?, ?, ?, ?, 1, ?, ?, 0, ?)
+                                quantity, unit_price_minor, amount_minor, discount_minor, net_minor, tax_minor
+                            ) VALUES (?, 1, ?, ?, ?, ?, 1, ?, ?, 0, ?, ?)
                             """,
                             redBillId, cmd.billLineId(), line.get("item_type"), line.get("item_code"),
-                            "RED:" + line.get("item_name"), refundAmt, refundAmt, refundAmt
+                            "RED:" + line.get("item_name"), refundAmt, refundAmt, refundAmt, redTax
                     );
 
-                    // 2. Dismantle net PAYMENT & ACCOUNT allocations by RefundPriorityStrategy
-                    List<Map<String, Object>> sources = jdbc.queryForList(
-                            """
-                            SELECT source_type, source_id, source_label,
-                                   SUM(CASE WHEN direction = 'APPLY' THEN amount_minor ELSE -amount_minor END) AS net_minor
-                              FROM acc_writeoff_allocation
-                             WHERE tenant_id = ? AND bill_id = ? AND source_type IN ('PAYMENT', 'ACCOUNT')
-                             GROUP BY source_type, source_id, source_label
-                            HAVING SUM(CASE WHEN direction = 'APPLY' THEN amount_minor ELSE -amount_minor END) > 0
-                            """,
-                            cmd.tenantId(), cmd.billId()
-                    );
-                    sources.sort(Comparator.comparingInt(m ->
-                            refundPriorityStrategy.priorityOf((String) m.get("source_type"), (String) m.get("source_label"))));
+                    // 2. Under AUTO_REVERSE_ALLOCATION, dismantle net PAYMENT & ACCOUNT allocations by RefundPriorityStrategy
+                    if (!requireResetFirst) {
+                        List<Map<String, Object>> sources = jdbc.queryForList(
+                                """
+                                SELECT source_type, source_id, source_label,
+                                       SUM(CASE WHEN direction = 'APPLY' THEN amount_minor ELSE -amount_minor END) AS net_minor
+                                  FROM acc_writeoff_allocation
+                                 WHERE tenant_id = ? AND bill_id = ? AND source_type IN ('PAYMENT', 'ACCOUNT')
+                                 GROUP BY source_type, source_id, source_label
+                                HAVING SUM(CASE WHEN direction = 'APPLY' THEN amount_minor ELSE -amount_minor END) > 0
+                                """,
+                                cmd.tenantId(), cmd.billId()
+                        );
+                        sources.sort(Comparator.comparingInt(m ->
+                                refundPriorityStrategy.priorityOf((String) m.get("source_type"), (String) m.get("source_label"))));
 
-                    long remainingToRefund = refundAmt;
-                    for (Map<String, Object> src : sources) {
-                        if (remainingToRefund <= 0) break;
-                        long avail = ((Number) src.get("net_minor")).longValue();
-                        long piece = Math.min(avail, remainingToRefund);
-                        String srcType = (String) src.get("source_type");
-                        long srcId = ((Number) src.get("source_id")).longValue();
-                        String srcLabel = (String) src.get("source_label");
+                        long remainingToRefund = refundAmt;
+                        for (Map<String, Object> src : sources) {
+                            if (remainingToRefund <= 0) break;
+                            long avail = ((Number) src.get("net_minor")).longValue();
+                            long piece = Math.min(avail, remainingToRefund);
+                            String srcType = (String) src.get("source_type");
+                            long srcId = ((Number) src.get("source_id")).longValue();
+                            String srcLabel = (String) src.get("source_label");
 
-                        insertAllocation(cmd.tenantId(), cmd.billId(), redBillId, srcType, srcId, srcLabel,
-                                "REVERSAL", currency, piece, "Red bill " + redNo + " reversal");
+                            insertAllocation(cmd.tenantId(), cmd.billId(), redBillId, null, srcType, srcId, srcLabel,
+                                    "REVERSAL", currency, piece, "Red bill " + redNo + " reversal");
 
-                        if ("PAYMENT".equals(srcType)) {
-                            paymentService.refund(new RefundPaymentCmd(
-                                    cmd.tenantId(), srcId, Money.of(piece, currency), "Red bill " + redNo, null
-                            ));
-                        } else {
-                            String accType = srcLabel.replace("ACCOUNT:", "");
-                            accountService.credit(new AccountChangeCmd(
-                                    cmd.tenantId(), partyId, accType, Money.of(piece, currency),
-                                    "REFUND", String.valueOf(redBillId), "Red bill refund " + redNo, null
-                            ));
+                            if ("PAYMENT".equals(srcType)) {
+                                paymentService.refund(new RefundPaymentCmd(
+                                        cmd.tenantId(), srcId, Money.of(piece, currency), "Red bill " + redNo, null
+                                ));
+                            } else {
+                                String accType = srcLabel.replace("ACCOUNT:", "");
+                                accountService.credit(new AccountChangeCmd(
+                                        cmd.tenantId(), partyId, accType, Money.of(piece, currency),
+                                        "REFUND", String.valueOf(redBillId), "Red bill refund " + redNo, null
+                                ));
+                            }
+                            remainingToRefund -= piece;
                         }
-                        remainingToRefund -= piece;
-                    }
-                    if (remainingToRefund > 0) {
-                        throw new AccountingException(AccountingErrorCode.INVALID_STATE,
-                                "Insufficient refundable writeoff allocations, shortfall=" + remainingToRefund);
+                        if (remainingToRefund > 0) {
+                            throw new AccountingException(AccountingErrorCode.INVALID_STATE,
+                                    "Insufficient refundable writeoff allocations, shortfall=" + remainingToRefund);
+                        }
                     }
 
                     // 3. Update projection fields on original line & bill
                     jdbc.update("UPDATE acc_bill_line SET refunded_minor = refunded_minor + ? WHERE id = ?", refundAmt, cmd.billLineId());
                     long newRefunded = origRefunded + refundAmt;
+                    long newSettled = requireResetFirst ? origSettled : origSettled - refundAmt;
                     String newStatus = (newRefunded >= origTotal) ? "REFUNDED" : "PARTIAL_REFUND";
                     jdbc.update(
-                            "UPDATE acc_bill SET refunded_minor = ?, settled_minor = settled_minor - ?, status = ?, updated_at = now() WHERE id = ?",
-                            newRefunded, refundAmt, newStatus, cmd.billId()
+                            "UPDATE acc_bill SET refunded_minor = ?, settled_minor = ?, status = ?, updated_at = now() WHERE id = ?",
+                            newRefunded, newSettled, newStatus, cmd.billId()
                     );
 
                     eventPublisher.publish(new AccountingEvent(
                             null, cmd.tenantId(), "RED_BILL_ISSUED", "BILL", String.valueOf(redBillId), currency,
-                            Map.of("redBillNo", redNo, "originalBillId", cmd.billId(), "refundedMinor", refundAmt, "origStatus", newStatus)
+                            Map.of("billId", cmd.billId(), "redBillId", redBillId, "redBillNo", redNo,
+                                    "partyId", partyId, "originalBillId", cmd.billId(),
+                                    "refundedMinor", refundAmt, "taxMinor", redTax, "origStatus", newStatus)
                     ));
 
                     return new RedRefundView(redBillId, redNo, refundAmt, newStatus);
@@ -408,21 +479,147 @@ public class JdbcBillingWriteoffService implements BillingWriteoffService {
                         String srcType = (String) src.get("source_type");
                         long srcId = ((Number) src.get("source_id")).longValue();
                         String srcLabel = (String) src.get("source_label");
-                        insertAllocation(cmd.tenantId(), cmd.billId(), null, srcType, srcId, srcLabel,
+                        insertAllocation(cmd.tenantId(), cmd.billId(), null, null, srcType, srcId, srcLabel,
                                 "REVERSAL", currency, net, "Reset clearing (FBRA): " + cmd.reason());
                         if ("PAYMENT".equals(srcType)) {
                             jdbc.update("UPDATE acc_payment_receipt SET settled_minor = settled_minor - ? WHERE id = ?", net, srcId);
                         }
                     }
 
+                    jdbc.update("UPDATE acc_writeoff_record SET status = 'REVERSED' WHERE tenant_id = ? AND bill_id = ? AND source_mode = 'APPLY' AND status = 'POSTED'",
+                            cmd.tenantId(), cmd.billId());
                     jdbc.update("UPDATE acc_bill SET settled_minor = 0, status = 'OPEN', paid_at = NULL, updated_at = now() WHERE id = ?", cmd.billId());
 
                     eventPublisher.publish(new AccountingEvent(
                             null, cmd.tenantId(), "WRITEOFF_REVERSED", "BILL", String.valueOf(cmd.billId()), currency,
                             Map.of("billId", cmd.billId(), "reversedMinor", origSettled, "reason", cmd.reason() == null ? "" : cmd.reason())
                     ));
+                    if (auditRecorder != null) {
+                        auditRecorder.record(new AuditEntry(
+                                cmd.tenantId(), "BILL", String.valueOf(cmd.billId()), "RESET_CLEARING",
+                                String.valueOf(orig.get("status")), "OPEN", null, null,
+                                Map.of("reversedMinor", origSettled, "reason", cmd.reason() == null ? "" : cmd.reason())
+                        ));
+                    }
                     return Boolean.TRUE;
                 }
+        );
+    }
+
+    @Override
+    @Transactional
+    public void resetClearingByRecord(ResetClearingByRecordCmd cmd) {
+        idempotency.execute(
+                cmd.tenantId(), "BILL_RESET_CLEARING_RECORD", cmd.idempotencyKey(), cmd, Boolean.class,
+                () -> {
+                    List<Map<String, Object>> recRows = jdbc.queryForList(
+                            "SELECT * FROM acc_writeoff_record WHERE tenant_id = ? AND id = ? FOR UPDATE",
+                            cmd.tenantId(), cmd.writeoffRecordId()
+                    );
+                    if (recRows.isEmpty()) {
+                        throw new AccountingException(AccountingErrorCode.NOT_FOUND, "Writeoff record not found: " + cmd.writeoffRecordId());
+                    }
+                    Map<String, Object> rec = recRows.get(0);
+                    if (!"APPLY".equals(rec.get("source_mode")) || !"POSTED".equals(rec.get("status"))) {
+                        throw new AccountingException(AccountingErrorCode.INVALID_STATE,
+                                "Only POSTED APPLY writeoff record can be reset: " + cmd.writeoffRecordId());
+                    }
+                    long billId = ((Number) rec.get("bill_id")).longValue();
+                    long recordAmt = ((Number) rec.get("amount_minor")).longValue();
+                    String currency = ((String) rec.get("currency")).trim();
+
+                    Map<String, Object> orig = lockBlueBill(cmd.tenantId(), billId);
+                    String partyId = (String) orig.get("party_id");
+                    long origSettled = ((Number) orig.get("settled_minor")).longValue();
+
+                    String revNo = noGenerator.nextNo(cmd.tenantId(), "WO-REV");
+                    long revRecordId = jdbc.queryForObject(
+                            """
+                            INSERT INTO acc_writeoff_record (
+                                tenant_id, writeoff_no, source_mode, reversal_of_id, bill_id, amount_minor, currency, status, memo
+                            ) VALUES (?, ?, 'REVERSAL', ?, ?, ?, ?, 'POSTED', ?)
+                            RETURNING id
+                            """,
+                            Long.class,
+                            cmd.tenantId(), revNo, cmd.writeoffRecordId(), billId, recordAmt, currency,
+                            "Reset clearing record " + rec.get("writeoff_no") + ": " + cmd.reason()
+                    );
+
+                    List<Map<String, Object>> allocs = jdbc.queryForList(
+                            """
+                            SELECT source_type, source_id, source_label, amount_minor
+                              FROM acc_writeoff_allocation
+                             WHERE tenant_id = ? AND writeoff_record_id = ? AND direction = 'APPLY'
+                               AND source_type IN ('PAYMENT', 'ACCOUNT')
+                             ORDER BY id
+                            """,
+                            cmd.tenantId(), cmd.writeoffRecordId()
+                    );
+                    for (Map<String, Object> a : allocs) {
+                        String srcType = (String) a.get("source_type");
+                        long srcId = ((Number) a.get("source_id")).longValue();
+                        String srcLabel = (String) a.get("source_label");
+                        long amt = ((Number) a.get("amount_minor")).longValue();
+
+                        insertAllocation(cmd.tenantId(), billId, null, revRecordId, srcType, srcId, srcLabel,
+                                "REVERSAL", currency, amt, "Reset clearing (FBRA) " + revNo);
+                        if ("PAYMENT".equals(srcType)) {
+                            jdbc.update("UPDATE acc_payment_receipt SET settled_minor = settled_minor - ? WHERE id = ?", amt, srcId);
+                        } else if ("ACCOUNT".equals(srcType)) {
+                            String accType = srcLabel.replace("ACCOUNT:", "");
+                            accountService.credit(new AccountChangeCmd(
+                                    cmd.tenantId(), partyId, accType, Money.of(amt, currency),
+                                    "REFUND", String.valueOf(revRecordId), "Reset clearing " + revNo, null
+                            ));
+                        }
+                    }
+
+                    jdbc.update("UPDATE acc_writeoff_record SET status = 'REVERSED' WHERE id = ?", cmd.writeoffRecordId());
+                    long newSettled = Math.max(0L, origSettled - recordAmt);
+                    String newStatus = (newSettled == 0L) ? "OPEN" : "PARTIAL";
+                    jdbc.update(
+                            "UPDATE acc_bill SET settled_minor = ?, status = ?, paid_at = NULL, updated_at = now() WHERE id = ?",
+                            newSettled, newStatus, billId
+                    );
+
+                    eventPublisher.publish(new AccountingEvent(
+                            null, cmd.tenantId(), "WRITEOFF_REVERSED", "BILL", String.valueOf(billId), currency,
+                            Map.of("billId", billId, "writeoffRecordId", cmd.writeoffRecordId(),
+                                    "reversalRecordId", revRecordId, "reversedMinor", recordAmt)
+                    ));
+                    if (auditRecorder != null) {
+                        auditRecorder.record(new AuditEntry(
+                                cmd.tenantId(), "WRITEOFF_RECORD", String.valueOf(cmd.writeoffRecordId()), "RESET_CLEARING_RECORD",
+                                "POSTED", "REVERSED", null, null,
+                                Map.of("billId", billId, "reversalRecordId", revRecordId, "reversedMinor", recordAmt)
+                        ));
+                    }
+                    return Boolean.TRUE;
+                }
+        );
+    }
+
+    @Override
+    public List<WriteoffRecordView> listWriteoffRecords(String tenantId, long billId) {
+        return jdbc.query(
+                """
+                SELECT id, writeoff_no, source_mode, reversal_of_id, bill_id, amount_minor, currency, status, memo
+                  FROM acc_writeoff_record
+                 WHERE tenant_id = ? AND bill_id = ?
+                 ORDER BY id DESC
+                """,
+                (rs, rowNum) -> new WriteoffRecordView(
+                        rs.getLong("id"),
+                        rs.getString("writeoff_no"),
+                        rs.getString("source_mode"),
+                        (Long) rs.getObject("reversal_of_id"),
+                        rs.getLong("bill_id"),
+                        rs.getLong("amount_minor"),
+                        rs.getString("currency").trim(),
+                        rs.getString("status"),
+                        rs.getString("memo")
+                ),
+                tenantId, billId
         );
     }
 
@@ -442,17 +639,17 @@ public class JdbcBillingWriteoffService implements BillingWriteoffService {
     }
 
     private void insertAllocation(
-            String tenantId, long billId, Long redBillId, String sourceType, Long sourceId,
+            String tenantId, long billId, Long redBillId, Long writeoffRecordId, String sourceType, Long sourceId,
             String sourceLabel, String direction, String currency, long amountMinor, String memo
     ) {
         jdbc.update(
                 """
                 INSERT INTO acc_writeoff_allocation (
-                    tenant_id, bill_id, red_bill_id, source_type, source_id, source_label,
+                    tenant_id, bill_id, red_bill_id, writeoff_record_id, source_type, source_id, source_label,
                     direction, currency, amount_minor, memo
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                tenantId, billId, redBillId, sourceType, sourceId, sourceLabel, direction, currency, amountMinor, memo
+                tenantId, billId, redBillId, writeoffRecordId, sourceType, sourceId, sourceLabel, direction, currency, amountMinor, memo
         );
     }
 

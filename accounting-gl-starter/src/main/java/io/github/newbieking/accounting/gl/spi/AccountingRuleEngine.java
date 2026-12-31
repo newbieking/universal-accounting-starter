@@ -11,5 +11,16 @@ public interface AccountingRuleEngine {
 
     List<GlEntrySpec> resolveEntries(AccountingEvent event);
 
-    record GlEntrySpec(String accountCode, String side, long amountMinor, String summary) {}
+    record GlEntrySpec(
+            String accountCode,
+            String side,
+            long amountMinor,
+            String summary,
+            String partyId,
+            Long billId
+    ) {
+        public GlEntrySpec(String accountCode, String side, long amountMinor, String summary) {
+            this(accountCode, side, amountMinor, summary, null, null);
+        }
+    }
 }

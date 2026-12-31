@@ -1,6 +1,8 @@
 package io.github.newbieking.accounting.writeoff.autoconfigure;
 
+import io.github.newbieking.accounting.core.autoconfigure.AccountingProperties;
 import io.github.newbieking.accounting.core.spi.AccountingEventPublisher;
+import io.github.newbieking.accounting.core.spi.AuditRecorder;
 import io.github.newbieking.accounting.core.spi.DocumentNoGenerator;
 import io.github.newbieking.accounting.core.spi.IdempotencyExecutor;
 import io.github.newbieking.accounting.payment.api.PaymentReceiptService;
@@ -18,6 +20,7 @@ import io.github.newbieking.accounting.writeoff.spi.AccountTypePolicy;
 import io.github.newbieking.accounting.writeoff.spi.DiscountAllocator;
 import io.github.newbieking.accounting.writeoff.spi.RefundPriorityStrategy;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -77,11 +80,14 @@ public class WriteoffAutoConfiguration {
             PaymentReceiptService paymentReceiptService,
             SourceAccountService sourceAccountService,
             DiscountAllocator discountAllocator,
-            RefundPriorityStrategy refundPriorityStrategy
+            RefundPriorityStrategy refundPriorityStrategy,
+            AccountingProperties properties,
+            ObjectProvider<AuditRecorder> auditRecorderProvider
     ) {
         return new JdbcBillingWriteoffService(
                 jdbcTemplate, objectMapper, idempotencyExecutor, documentNoGenerator, eventPublisher,
-                paymentReceiptService, sourceAccountService, discountAllocator, refundPriorityStrategy
+                paymentReceiptService, sourceAccountService, discountAllocator, refundPriorityStrategy,
+                properties.resolveClearedBillRedPolicy(), auditRecorderProvider.getIfAvailable()
         );
     }
 

@@ -19,6 +19,10 @@ public interface BillingWriteoffService {
 
     void resetClearing(ResetClearingCmd cmd);
 
+    void resetClearingByRecord(ResetClearingByRecordCmd cmd);
+
+    List<WriteoffRecordView> listWriteoffRecords(String tenantId, long billId);
+
     record BillLineInput(
             String itemType,
             String itemCode,
@@ -27,8 +31,22 @@ public interface BillingWriteoffService {
             long unitPriceMinor,
             long amountMinor,
             Long explicitDiscountMinor,
-            Map<String, Object> bizMeta
-    ) {}
+            Map<String, Object> bizMeta,
+            long taxMinor
+    ) {
+        public BillLineInput(
+                String itemType,
+                String itemCode,
+                String itemName,
+                int quantity,
+                long unitPriceMinor,
+                long amountMinor,
+                Long explicitDiscountMinor,
+                Map<String, Object> bizMeta
+        ) {
+            this(itemType, itemCode, itemName, quantity, unitPriceMinor, amountMinor, explicitDiscountMinor, bizMeta, 0L);
+        }
+    }
 
     record IssueBlueBillCmd(
             BizContext ctx,
@@ -71,6 +89,25 @@ public interface BillingWriteoffService {
             long billId,
             String reason,
             String idempotencyKey
+    ) {}
+
+    record ResetClearingByRecordCmd(
+            String tenantId,
+            long writeoffRecordId,
+            String reason,
+            String idempotencyKey
+    ) {}
+
+    record WriteoffRecordView(
+            long id,
+            String writeoffNo,
+            String sourceMode,
+            Long reversalOfId,
+            long billId,
+            long amountMinor,
+            String currency,
+            String status,
+            String memo
     ) {}
 
     record BillView(

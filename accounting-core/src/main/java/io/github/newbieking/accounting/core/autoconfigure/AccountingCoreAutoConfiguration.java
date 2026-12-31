@@ -1,9 +1,13 @@
 package io.github.newbieking.accounting.core.autoconfigure;
 
+import io.github.newbieking.accounting.core.internal.DefaultCurrencyRegistry;
 import io.github.newbieking.accounting.core.internal.DefaultDocumentNoGenerator;
+import io.github.newbieking.accounting.core.internal.JdbcAuditRecorder;
 import io.github.newbieking.accounting.core.internal.JdbcIdempotencyExecutor;
 import io.github.newbieking.accounting.core.internal.JdbcOutboxEventPublisher;
 import io.github.newbieking.accounting.core.spi.AccountingEventPublisher;
+import io.github.newbieking.accounting.core.spi.AuditRecorder;
+import io.github.newbieking.accounting.core.spi.CurrencyRegistry;
 import io.github.newbieking.accounting.core.spi.DocumentNoGenerator;
 import io.github.newbieking.accounting.core.spi.IdempotencyExecutor;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -32,6 +36,19 @@ public class AccountingCoreAutoConfiguration {
     @ConditionalOnMissingBean
     public IdempotencyExecutor idempotencyExecutor(JdbcTemplate jdbcTemplate, ObjectMapper objectMapper) {
         return new JdbcIdempotencyExecutor(jdbcTemplate, objectMapper);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public CurrencyRegistry currencyRegistry() {
+        return new DefaultCurrencyRegistry();
+    }
+
+    @Bean
+    @ConditionalOnBean({JdbcTemplate.class, ObjectMapper.class})
+    @ConditionalOnMissingBean
+    public AuditRecorder auditRecorder(JdbcTemplate jdbcTemplate, ObjectMapper objectMapper) {
+        return new JdbcAuditRecorder(jdbcTemplate, objectMapper);
     }
 
     @Bean

@@ -5,8 +5,10 @@ import io.github.newbieking.accounting.core.exception.AccountingErrorCode;
 import io.github.newbieking.accounting.core.exception.AccountingException;
 import io.github.newbieking.accounting.core.model.BizContext;
 import io.github.newbieking.accounting.core.model.Money;
+import io.github.newbieking.accounting.core.spi.AuditRecorder;
 import io.github.newbieking.accounting.gl.api.GlPostingService;
 import io.github.newbieking.accounting.gl.api.GlPostingService.PostVoucherCmd;
+import io.github.newbieking.accounting.gl.api.GlReconciliationService;
 import io.github.newbieking.accounting.gl.api.PeriodCloseService;
 import io.github.newbieking.accounting.gl.spi.AccountingRuleEngine.GlEntrySpec;
 import io.github.newbieking.accounting.writeoff.api.AccountingReconciliationService;
@@ -40,6 +42,8 @@ import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -65,7 +69,9 @@ class FullAccountingFlowTest {
     @Autowired BillingWriteoffService writeoffService;
     @Autowired AccountingReconciliationService reconciliationService;
     @Autowired GlPostingService glPostingService;
+    @Autowired GlReconciliationService glReconciliationService;
     @Autowired PeriodCloseService periodCloseService;
+    @Autowired AuditRecorder auditRecorder;
 
     private static boolean migrated = false;
 
@@ -82,7 +88,9 @@ class FullAccountingFlowTest {
 
         PathMatchingResourcePatternResolver resolver = new PathMatchingResourcePatternResolver();
         for (String loc : locations) {
-            for (Resource r : resolver.getResources(loc + "/*.sql")) {
+            Resource[] resources = resolver.getResources(loc + "/*.sql");
+            Arrays.sort(resources, Comparator.comparing(Resource::getFilename));
+            for (Resource r : resources) {
                 jdbc.execute(r.getContentAsString(StandardCharsets.UTF_8));
             }
         }
@@ -124,6 +132,7 @@ class FullAccountingFlowTest {
         ));
         assertEquals("PAID", paid.status());
         assertEquals(15000L, paid.settledMinor());
+        assertEquals(1, writeoffService.listWriteoffRecords(tenant, blue.billId()).size());
 
         // 4. Red refund line 1 (90.00): priority dismantles WECHAT 50.00 + CASH_PRINCIPAL 40.00 (BONUS stays 0)
         Long line1Id = jdbc.queryForObject("SELECT id FROM acc_bill_line WHERE bill_id = ? AND line_no = 1", Long.class, blue.billId());
@@ -170,11 +179,22 @@ class FullAccountingFlowTest {
         );
         assertEquals(0L, pendingOutbox);
 
-        // 7. Fiscal period close blocks new postings into closed period
+        // Verify GL Trial Balance (total debit == total credit) and GL-to-Subledger AR tie-out
+        var trialBalance = glReconciliationService.queryTrialBalance(tenant, "CNY");
+        assertFalse(trialBalance.isEmpty());
+        long sumDr = trialBalance.stream().mapToLong(GlReconciliationService.TrialBalanceRow::debitTotalMinor).sum();
+        long sumCr = trialBalance.stream().mapToLong(GlReconciliationService.TrialBalanceRow::creditTotalMinor).sum();
+        assertEquals(sumDr, sumCr, "GL trial balance debit must equal credit");
+
+        var tieOut = glReconciliationService.checkSubledgerTieOut(tenant, "1122", "CNY");
+        assertTrue(tieOut.balanced(), "Expected GL AR == Subledger open balance, got: " + tieOut);
+
+        // 7. Fiscal period close blocks new postings into closed period & writes audit trail
         LocalDate today = LocalDate.now();
         String ym = today.format(DateTimeFormatter.ofPattern("yyyy-MM"));
         periodCloseService.closePeriod(tenant, ym, "finance-admin");
         assertTrue(periodCloseService.isPeriodClosed(tenant, today));
+        assertFalse(auditRecorder.listByEntity(tenant, "PERIOD_CLOSE", ym, 10).isEmpty());
 
         AccountingException ex = assertThrows(AccountingException.class, () -> glPostingService.postVoucher(new PostVoucherCmd(
                 tenant, today, "CNY", "MANUAL", null, null,

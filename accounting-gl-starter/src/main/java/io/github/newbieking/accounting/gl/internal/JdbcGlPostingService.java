@@ -68,6 +68,7 @@ public class JdbcGlPostingService implements GlPostingService {
         ensureAccount(tenantId, DefaultAccountingRuleEngine.ACCT_BANK, "Bank / External Channel Deposit", "ASSET", "DEBIT", false);
         ensureAccount(tenantId, DefaultAccountingRuleEngine.ACCT_AR, "Accounts Receivable", "ASSET", "DEBIT", true);
         ensureAccount(tenantId, DefaultAccountingRuleEngine.ACCT_PREPAYMENT, "Unearned Revenue / Prepayment", "LIABILITY", "CREDIT", false);
+        ensureAccount(tenantId, DefaultAccountingRuleEngine.ACCT_OUTPUT_TAX, "Output VAT Payable", "LIABILITY", "CREDIT", false);
         ensureAccount(tenantId, DefaultAccountingRuleEngine.ACCT_REVENUE, "Main Operating Revenue", "REVENUE", "CREDIT", false);
     }
 
@@ -133,10 +134,10 @@ public class JdbcGlPostingService implements GlPostingService {
                         jdbc.update(
                                 """
                                 INSERT INTO acc_gl_entry (
-                                    tenant_id, voucher_id, line_no, account_code, side, currency, amount_minor, summary
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                    tenant_id, voucher_id, line_no, account_code, side, currency, amount_minor, summary, party_id, bill_id
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                 """,
-                                cmd.tenantId(), voucherId, i + 1, e.accountCode(), e.side(), currency, e.amountMinor(), e.summary()
+                                cmd.tenantId(), voucherId, i + 1, e.accountCode(), e.side(), currency, e.amountMinor(), e.summary(), e.partyId(), e.billId()
                         );
                     }
 
@@ -159,12 +160,14 @@ public class JdbcGlPostingService implements GlPostingService {
         String currency = ((String) orig.get("currency")).trim();
 
         List<GlEntrySpec> reversedEntries = jdbc.query(
-                "SELECT account_code, side, amount_minor, summary FROM acc_gl_entry WHERE voucher_id = ? ORDER BY line_no",
+                "SELECT account_code, side, amount_minor, summary, party_id, bill_id FROM acc_gl_entry WHERE voucher_id = ? ORDER BY line_no",
                 (rs, i) -> new GlEntrySpec(
                         rs.getString("account_code"),
                         "DEBIT".equals(rs.getString("side")) ? "CREDIT" : "DEBIT",
                         rs.getLong("amount_minor"),
-                        "Reversal: " + rs.getString("summary")
+                        "Reversal: " + rs.getString("summary"),
+                        rs.getString("party_id"),
+                        (Long) rs.getObject("bill_id")
                 ),
                 cmd.voucherId()
         );
@@ -200,33 +203,44 @@ public class JdbcGlPostingService implements GlPostingService {
             String currency = ((String) row.get("currency")).trim();
             LocalDate bizDate = ((Timestamp) row.get("created_at")).toInstant().atOffset(ZoneOffset.UTC).toLocalDate();
 
-            Map<String, Object> payload;
             try {
-                payload = mapper.readValue((String) row.get("payload_json"), new TypeReference<>() {});
-            } catch (Exception e) {
-                throw new AccountingException(AccountingErrorCode.SERIALIZATION_ERROR, "Failed to parse outbox payload", e);
+                Map<String, Object> payload = mapper.readValue((String) row.get("payload_json"), new TypeReference<>() {});
+                AccountingEvent event = new AccountingEvent(
+                        eventId, tenantId, (String) row.get("event_type"),
+                        (String) row.get("aggregate_type"), (String) row.get("aggregate_id"),
+                        currency, payload
+                );
+
+                List<GlEntrySpec> entries = ruleEngine.resolveEntries(event);
+                if (!entries.isEmpty()) {
+                    postVoucher(new PostVoucherCmd(
+                            tenantId, bizDate, currency, "AUTO", eventId, null, entries,
+                            "Auto GL from " + event.eventType() + " (" + event.aggregateId() + ")",
+                            "OUTBOX:" + eventId
+                    ));
+                    posted++;
+                }
+
+                jdbc.update(
+                        "UPDATE acc_outbox_event SET status = 'PUBLISHED', published_at = now(), last_error = NULL WHERE id = ?",
+                        outboxId
+                );
+            } catch (Exception ex) {
+                String err = ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage();
+                if (err.length() > 480) {
+                    err = err.substring(0, 480);
+                }
+                jdbc.update(
+                        """
+                        UPDATE acc_outbox_event
+                           SET retry_count = retry_count + 1,
+                               status = CASE WHEN retry_count + 1 >= 3 THEN 'FAILED' ELSE 'PENDING' END,
+                               last_error = ?
+                         WHERE id = ?
+                        """,
+                        err, outboxId
+                );
             }
-
-            AccountingEvent event = new AccountingEvent(
-                    eventId, tenantId, (String) row.get("event_type"),
-                    (String) row.get("aggregate_type"), (String) row.get("aggregate_id"),
-                    currency, payload
-            );
-
-            List<GlEntrySpec> entries = ruleEngine.resolveEntries(event);
-            if (!entries.isEmpty()) {
-                postVoucher(new PostVoucherCmd(
-                        tenantId, bizDate, currency, "AUTO", eventId, null, entries,
-                        "Auto GL from " + event.eventType() + " (" + event.aggregateId() + ")",
-                        "OUTBOX:" + eventId
-                ));
-                posted++;
-            }
-
-            jdbc.update(
-                    "UPDATE acc_outbox_event SET status = 'PUBLISHED', published_at = now() WHERE id = ?",
-                    outboxId
-            );
         }
         return posted;
     }
