@@ -176,10 +176,17 @@ public class JdbcBillingWriteoffService implements BillingWriteoffService {
                     }
 
                     if (cmd.totalDiscountMinor() > 0) {
-                        String label = (cmd.discountLabel() == null || cmd.discountLabel().isBlank())
-                                ? "COUPON:DISCOUNT" : "COUPON:" + cmd.discountLabel();
-                        insertAllocation(tenantId, billId, null, null, "COUPON", null, label, "APPLY", currency,
-                                cmd.totalDiscountMinor(), "Line-allocated commercial discount");
+                        String code = (cmd.discountLabel() == null || cmd.discountLabel().isBlank())
+                                ? "DISCOUNT" : cmd.discountLabel().trim();
+                        jdbc.update(
+                                """
+                                INSERT INTO acc_bill_discount (
+                                    tenant_id, bill_id, bill_line_id, discount_type, discount_code,
+                                    bearer, currency, amount_minor, biz_meta
+                                ) VALUES (?, ?, NULL, 'COUPON', ?, 'MERCHANT', ?, ?, '{}'::jsonb)
+                                """,
+                                tenantId, billId, code, currency, cmd.totalDiscountMinor()
+                        );
                     }
 
                     eventPublisher.publish(new AccountingEvent(

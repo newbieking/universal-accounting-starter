@@ -133,6 +133,16 @@ class FullAccountingFlowTest {
         assertEquals("PAID", paid.status());
         assertEquals(15000L, paid.settledMinor());
         assertEquals(1, writeoffService.listWriteoffRecords(tenant, blue.billId()).size());
+        Long discCount = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM acc_bill_discount WHERE bill_id = ? AND discount_code = 'SAVE50' AND amount_minor = 5000",
+                Long.class, blue.billId()
+        );
+        assertEquals(1L, discCount);
+        Long couponInWriteoff = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM acc_writeoff_allocation WHERE bill_id = ? AND source_type = 'COUPON'",
+                Long.class, blue.billId()
+        );
+        assertEquals(0L, couponInWriteoff, "COUPON must be stored in acc_bill_discount, not acc_writeoff_allocation");
 
         // 4. Red refund line 1 (90.00): priority dismantles WECHAT 50.00 + CASH_PRINCIPAL 40.00 (BONUS stays 0)
         Long line1Id = jdbc.queryForObject("SELECT id FROM acc_bill_line WHERE bill_id = ? AND line_no = 1", Long.class, blue.billId());
